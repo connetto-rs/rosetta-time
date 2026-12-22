@@ -4,6 +4,8 @@
 
 use core::fmt::{self, Display, Formatter};
 
+use sql_values::postgres::PgInterval;
+
 /// Microseconds in a second.
 const MICROSECONDS_PER_SECOND: i64 = 1_000_000;
 
@@ -19,21 +21,15 @@ pub(super) enum IntervalError {
     /// The interval exceeds what a span holds in one of its units.
     #[error("the interval `{0}` exceeds the range of a jiff::Span")]
     OutOfRange(IntervalFields, #[source] jiff::Error),
-    /// The text is neither PostgreSQL's interval output nor ISO 8601.
+    /// PostgreSQL refuses to read the text as an interval.
     #[cfg(feature = "sqlite")]
-    #[error(
-        "cannot read {0:?} as an interval in PostgreSQL's output format, such as `1 day 02:00:00`"
-    )]
-    Unreadable(String),
-    /// The text starts as an ISO 8601 duration but jiff cannot read it.
-    #[cfg(feature = "sqlite")]
-    #[error("cannot read {text:?} as an ISO 8601 duration")]
-    UnreadableIso {
+    #[error("cannot read {text:?} as an interval")]
+    Unreadable {
         /// The text read.
         text: String,
-        /// Why jiff refused it.
+        /// Why PostgreSQL refuses it.
         #[source]
-        source: jiff::Error,
+        source: sql_values::postgres::IntervalError,
     },
 }
 
@@ -92,141 +88,36 @@ impl TryFrom<IntervalFields> for jiff::Span {
 
 /// Writes the interval as PostgreSQL prints it under its default
 /// `IntervalStyle`, such as `1 year 2 mons 3 days 04:05:06.5` or `-1 days`.
-///
-/// Each count carries its own sign and is plural unless it is exactly one.
-/// The clock, whose hours are unbounded, prints only when it is not zero,
-/// except for an interval that is zero throughout.
 impl Display for IntervalFields {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        let mut separator = "";
-        for (count, singular, plural) in [
-            (self.months / 12, "year", "years"),
-            (self.months % 12, "mon", "mons"),
-            (self.days, "day", "days"),
-        ] {
-            if count != 0 {
-                let unit = if count == 1 { singular } else { plural };
-                write!(formatter, "{separator}{count} {unit}")?;
-                separator = " ";
-            }
+        PgInterval {
+            months: self.months,
+            days: self.days,
+            microseconds: self.microseconds,
         }
-        if self.microseconds == 0 && !separator.is_empty() {
-            return Ok(());
-        }
-        let sign = if self.microseconds < 0 { "-" } else { "" };
-        let magnitude = self.microseconds.unsigned_abs();
-        let seconds = magnitude / MICROSECONDS_PER_SECOND.unsigned_abs();
-        write!(
-            formatter,
-            "{separator}{sign}{:02}:{:02}:{:02}",
-            seconds / 3_600,
-            seconds % 3_600 / 60,
-            seconds % 60
-        )?;
-        let mut fraction = magnitude % MICROSECONDS_PER_SECOND.unsigned_abs();
-        if fraction == 0 {
-            return Ok(());
-        }
-        let mut width = 6;
-        while fraction.is_multiple_of(10) {
-            fraction /= 10;
-            width -= 1;
-        }
-        write!(formatter, ".{fraction:0width$}")
+        .fmt(formatter)
     }
 }
 
-/// Reads PostgreSQL's interval output, the form [`Display`] writes, or an
-/// ISO 8601 duration such as `P1DT2H`, which is folded into the three counts.
+/// Reads the text as PostgreSQL reads an interval, the form [`Display`]
+/// writes and ISO 8601 durations such as `P1DT2H` included.
 #[cfg(feature = "sqlite")]
 impl core::str::FromStr for IntervalFields {
     type Err = IntervalError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let trimmed = text.trim();
-        if trimmed
-            .trim_start_matches(['+', '-'])
-            .starts_with(['P', 'p'])
-        {
-            let span: jiff::Span =
-                trimmed
-                    .parse()
-                    .map_err(|source| IntervalError::UnreadableIso {
-                        text: text.to_owned(),
-                        source,
-                    })?;
-            return Self::try_from(span);
-        }
-        parse_postgres_output(trimmed).ok_or_else(|| IntervalError::Unreadable(text.to_owned()))
+        let interval = sql_values::postgres::parse_interval(text).map_err(|source| {
+            IntervalError::Unreadable {
+                text: text.to_owned(),
+                source,
+            }
+        })?;
+        Ok(Self {
+            months: interval.months,
+            days: interval.days,
+            microseconds: interval.microseconds,
+        })
     }
-}
-
-/// Reads a sequence of `N year(s)`, `N mon(s)`, `N day(s)` and
-/// `[-]H:MM:SS[.ffffff]`, answering `None` for anything else or an overflow.
-#[cfg(feature = "sqlite")]
-fn parse_postgres_output(text: &str) -> Option<IntervalFields> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut fields = IntervalFields::default();
-    let mut tokens = text.split_whitespace();
-    while let Some(token) = tokens.next() {
-        if token.contains(':') {
-            fields.microseconds = fields.microseconds.checked_add(parse_clock(token)?)?;
-            continue;
-        }
-        let count: i32 = token.parse().ok()?;
-        let (counter, per_unit) = match tokens.next()? {
-            "year" | "years" => (&mut fields.months, 12),
-            "mon" | "mons" => (&mut fields.months, 1),
-            "day" | "days" => (&mut fields.days, 1),
-            _ => return None,
-        };
-        *counter = counter.checked_add(count.checked_mul(per_unit)?)?;
-    }
-    Some(fields)
-}
-
-/// Reads `[-]H:MM:SS[.ffffff]` as microseconds, with the hours unbounded.
-#[cfg(feature = "sqlite")]
-fn parse_clock(token: &str) -> Option<i64> {
-    let (negative, clock) = match token.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, token),
-    };
-    let mut parts = clock.split(':');
-    let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() || minutes.len() != 2 {
-        return None;
-    }
-    let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
-    if seconds.len() != 2 || fraction.len() > 6 {
-        return None;
-    }
-    let (minutes, seconds) = (digits(minutes)?, digits(seconds)?);
-    if minutes >= 60 || seconds >= 60 {
-        return None;
-    }
-    let fraction = if fraction.is_empty() {
-        0
-    } else {
-        digits(fraction)? * 10_i64.pow(6 - u32::try_from(fraction.len()).ok()?)
-    };
-    let magnitude = digits(hours)?
-        .checked_mul(3_600)?
-        .checked_add(minutes * 60 + seconds)?
-        .checked_mul(MICROSECONDS_PER_SECOND)?
-        .checked_add(fraction)?;
-    Some(if negative { -magnitude } else { magnitude })
-}
-
-/// Reads a non-empty run of ASCII digits.
-#[cfg(feature = "sqlite")]
-fn digits(text: &str) -> Option<i64> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
 }
 
 #[cfg(test)]
@@ -340,39 +231,38 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[test]
-    fn test_from_str_folds_iso_8601() {
-        assert_eq!(
-            "P1Y1WT2H".parse::<IntervalFields>().unwrap(),
-            fields(12, 7, 7_200_000_000)
-        );
-        assert_eq!("-P1D".parse::<IntervalFields>().unwrap(), fields(0, -1, 0));
-        assert!(matches!(
-            "P1X".parse::<IntervalFields>(),
-            Err(IntervalError::UnreadableIso { .. })
-        ));
+    fn test_from_str_reads_what_postgres_reads() {
+        for (text, interval) in [
+            ("P1Y1WT2H", fields(12, 7, 7_200_000_000)),
+            ("@ 1 hour ago", fields(0, 0, -3_600_000_000)),
+            (" 1 day 2", fields(0, 1, 2_000_000)),
+            ("1 week", fields(0, 7, 0)),
+            ("1 days 1:2:03", fields(0, 1, 3_723_000_000)),
+            ("00:00:00.1234567", fields(0, 0, 123_457)),
+            ("1:00", fields(0, 0, 3_600_000_000)),
+        ] {
+            assert_eq!(
+                text.parse::<IntervalFields>().unwrap(),
+                interval,
+                "{text:?}"
+            );
+        }
     }
 
     #[cfg(feature = "sqlite")]
     #[test]
-    fn test_from_str_refuses_other_text() {
+    fn test_from_str_refuses_what_postgres_refuses() {
         for text in [
             "",
-            "1 day 2",
-            "1 week",
-            "1 days 1:2:03",
+            "1 day 1 day",
             "00:60:00",
-            "00:00:00.1234567",
-            "1:00",
             "99999999999 years",
             "+-1:00:00",
+            "-P1D",
+            "p1d",
+            "P1X",
         ] {
-            assert!(
-                matches!(
-                    text.parse::<IntervalFields>(),
-                    Err(IntervalError::Unreadable(_))
-                ),
-                "{text:?}"
-            );
+            assert!(text.parse::<IntervalFields>().is_err(), "{text:?}");
         }
     }
 }
